@@ -3,6 +3,12 @@
 > Forked from [`@ex-machina/opencode-anthropic-auth`](https://github.com/ex-machina-co/opencode-anthropic-auth).
 > Entries below version 1.9.0 are from the upstream project.
 
+## 1.13.1
+
+### Patch Changes
+
+- Bump the spoofed Claude Code client version from `2.1.87` to `2.1.280`. Anthropic gates newer models on a minimum client version, so requests were being rejected with `Claude Code 2.1.87 does not support this model; version 2.1.280 or newer is required`. The version is sent in two places, both now updated: the `user-agent` header (`claude-cli/<version> (external, cli)`) and the `cc_version` field of the `x-anthropic-billing-header` block injected as `system[0]`. `USER_AGENT` is now derived from `CLAUDE_CODE_VERSION` so the two cannot drift apart again.
+
 ## 1.13.0
 
 ### Minor Changes

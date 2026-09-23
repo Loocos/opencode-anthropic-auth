@@ -40,10 +40,17 @@ export const CLAUDE_CODE_IDENTITY =
 
 export const CCH_SALT = '59cf53e54c78'
 export const CCH_POSITIONS = [4, 7, 20]
-export const CLAUDE_CODE_VERSION = '2.1.87'
+/**
+ * Spoofed Claude Code client version. Anthropic gates newer models on a
+ * minimum client version (e.g. claude-opus-5 requires >= 2.1.280) and rejects
+ * older clients with "Claude Code <version> does not support this model".
+ * Keep this at or above the newest gate; bump when a new model is refused.
+ */
+export const CLAUDE_CODE_VERSION = '2.1.280'
 export const CLAUDE_CODE_ENTRYPOINT = 'sdk-cli'
 
-export const USER_AGENT = 'claude-cli/2.1.87 (external, cli)'
+/** Derived from CLAUDE_CODE_VERSION so the two can never drift apart. */
+export const USER_AGENT = `claude-cli/${CLAUDE_CODE_VERSION} (external, cli)`
 
 /**
  * Anchors that identify paragraphs to remove from the system prompt.
