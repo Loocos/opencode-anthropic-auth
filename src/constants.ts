@@ -29,12 +29,34 @@ export const OAUTH_SCOPES = [
 
 export const TOOL_PREFIX = 'mcp_'
 
+/**
+ * Request headers OpenCode V2 adds for its own gateway/session affinity. They
+ * carry no meaning for api.anthropic.com and only identify the client, so the
+ * V2 request path drops them (V1 never sent them).
+ */
+export const OPENCODE_CLIENT_HEADER_PREFIXES = ['x-opencode-']
+export const OPENCODE_CLIENT_HEADERS = [
+  'x-session-affinity',
+  'x-session-id',
+  'x-parent-session-id',
+]
+
 export const REQUIRED_BETAS = [
   'oauth-2025-04-20',
   'interleaved-thinking-2025-05-14',
 ]
 
 export const OPENCODE_IDENTITY_PREFIX = 'You are OpenCode'
+/**
+ * Opening sentences of OpenCode's own identity paragraph. V1 starts its prompt
+ * with "You are OpenCode…"; V2 starts with "You are an AI agent running in
+ * OpenCode, a coding agent harness…". Paragraphs containing any of these are
+ * dropped and replaced by the Claude Code identity.
+ */
+export const OPENCODE_IDENTITY_PREFIXES = [
+  OPENCODE_IDENTITY_PREFIX,
+  'You are an AI agent running in OpenCode',
+]
 export const CLAUDE_CODE_IDENTITY =
   "You are a Claude agent, built on Anthropic's Claude Agent SDK."
 

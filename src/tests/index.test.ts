@@ -12,7 +12,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { AccountStore } from '../accounts'
-import { AnthropicAuthPlugin } from '../index'
+import { AnthropicAuthPlugin } from '../v1'
 
 // Isolate the account store for the WHOLE file so no test ever reads the real
 // user store at ~/.local/share/opencode-anthropic-auth/accounts.json.

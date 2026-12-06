@@ -7,6 +7,33 @@ export type RefreshedTokens = {
 }
 
 /**
+ * The token endpoint answered with a non-retryable HTTP error (typically 400
+ * `invalid_grant`: the refresh token was revoked or already rotated by another
+ * client). Carries the status so callers can tell a dead account apart from a
+ * transient network failure.
+ */
+export class TokenRefreshError extends Error {
+  readonly status: number
+
+  constructor(status: number, body: string) {
+    super(`Token refresh failed: ${status} — ${body}`)
+    this.name = 'TokenRefreshError'
+    this.status = status
+  }
+}
+
+/** True when a refresh failure means the refresh token itself is unusable. */
+export function isDeadRefreshToken(error: unknown): boolean {
+  return (
+    error instanceof TokenRefreshError &&
+    error.status >= 400 &&
+    error.status < 500 &&
+    error.status !== 408 &&
+    error.status !== 429
+  )
+}
+
+/**
  * Exchange a refresh token for a fresh access token, retrying transient
  * failures (5xx and network errors) with exponential backoff.
  *
@@ -48,7 +75,7 @@ export async function refreshAccessToken(
         }
 
         const body = await response.text().catch(() => '')
-        throw new Error(`Token refresh failed: ${response.status} — ${body}`)
+        throw new TokenRefreshError(response.status, body)
       }
 
       const json = (await response.json()) as {

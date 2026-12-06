@@ -3,6 +3,20 @@
 > Forked from [`@ex-machina/opencode-anthropic-auth`](https://github.com/ex-machina-co/opencode-anthropic-auth).
 > Entries below version 1.9.0 are from the upstream project.
 
+## 1.14.0
+
+### Minor Changes
+
+- **OpenCode V2 support.** The package now works with both OpenCode V1 and OpenCode V2 (`@opencode/plugin`) from a single install: its default export is a V2 plugin definition (`id` + `setup`) that is also a V1 plugin module (`server`). The V1 implementation is unchanged.
+  - **Claude Pro/Max sign-in** is an OAuth method on V2's `anthropic` integration. It uses the method ID `oauth`, so the Anthropic login OpenCode V2 migrates from V1's `auth.json` keeps refreshing without a new sign-in. OpenCode refreshes tokens through the plugin and coordinates concurrent refreshes itself.
+  - **Multi-account failover** runs in V2's `http.request` session hook over OpenCode's own stored credentials: every Claude sign-in is a regular OpenCode credential labeled by email (visible, switchable and removable in OpenCode), with the same triggers (429/401/403/529, 200 + SSE error, dead refresh tokens), cooldowns and last-resort retries as V1. The working account is promoted with `credential.activate`; a sign-in Claude rejected is flagged as needing a new sign-in. Cooldowns are keyed by credential ID, so token rotation can no longer desynchronize them.
+  - **V1 account pool import:** on first start under V2, the extra accounts from `accounts.json` are imported once as OpenCode credentials (deduplicated, active account preserved). Opt out with the plugin option `{ "importV1Accounts": false }`.
+  - Anthropic model costs are zeroed while a Claude sign-in is the active connection; API-key connections are left untouched.
+  - The V2 request path also removes V2's OpenCode identity paragraph from the system prompt and the `x-opencode-*` / session-affinity headers V2 adds, and decodes a compressed request body before rewriting it.
+- Anthropic-defined tools (versioned types such as `web_search_20250305` or `bash_20250124`) keep their fixed names instead of being `mcp_`-prefixed, which the API would reject.
+- The rewritten response stream now propagates cancellation upstream (an interrupted session releases the HTTP connection) and drops the stale `content-length`.
+- Packaging: `"type": "module"` and an `exports` map (the build is ESM, loadable by Node as well as Bun); both SDKs are optional peer dependencies (only types are imported). The entrypoint no longer has the named `AnthropicAuthPlugin` export — only the default export — because older V1 loaders call every exported function as a plugin.
+
 ## 1.13.1
 
 ### Patch Changes

@@ -2,7 +2,9 @@ import { buildBillingHeaderValue } from './cch.ts'
 import {
   CLAUDE_CODE_ENTRYPOINT,
   CLAUDE_CODE_IDENTITY,
-  OPENCODE_IDENTITY_PREFIX,
+  OPENCODE_CLIENT_HEADER_PREFIXES,
+  OPENCODE_CLIENT_HEADERS,
+  OPENCODE_IDENTITY_PREFIXES,
   PARAGRAPH_REMOVAL_ANCHORS,
   REQUIRED_BETAS,
   TEXT_REPLACEMENTS,
@@ -99,16 +101,58 @@ export function setOAuthHeaders(
 }
 
 /**
+ * Drop the OpenCode-specific identification/affinity headers OpenCode V2 adds
+ * to every model request (`x-opencode-*`, `x-session-affinity`, …). They only
+ * matter to OpenCode's own gateway.
+ */
+export function stripOpenCodeHeaders(headers: Headers): Headers {
+  const names: string[] = []
+  headers.forEach((_value, key) => {
+    names.push(key)
+  })
+  for (const name of names) {
+    const lower = name.toLowerCase()
+    if (
+      OPENCODE_CLIENT_HEADERS.includes(lower) ||
+      OPENCODE_CLIENT_HEADER_PREFIXES.some((prefix) => lower.startsWith(prefix))
+    ) {
+      headers.delete(name)
+    }
+  }
+  return headers
+}
+
+/**
+ * Anthropic-defined tools (server tools such as `web_search_20250305`, or
+ * client tools such as `bash_20250124`) carry a versioned `type` and a name the
+ * API fixes — renaming them is rejected. Custom tools have no type, `custom`, or
+ * (in tests) `function`.
+ */
+function isAnthropicDefinedTool(tool: { type?: unknown }): boolean {
+  return typeof tool.type === 'string' && /_\d{8}$/.test(tool.type)
+}
+
+/**
  * Add TOOL_PREFIX to tool names in the request body.
  * Prefixes both tool definitions and tool_use blocks in messages.
+ * Anthropic-defined tools (and their tool_use blocks) keep their fixed names.
  */
 export function prefixToolNames(parsed: Record<string, unknown>): string {
+  // Names of Anthropic-defined tools: never prefixed, in definitions or history.
+  const reserved = new Set<string>()
+
   if (parsed.tools && Array.isArray(parsed.tools)) {
     parsed.tools = parsed.tools.map(
-      (tool: { name?: string; [k: string]: unknown }) => ({
-        ...tool,
-        name: tool.name ? prefixName(tool.name) : tool.name,
-      }),
+      (tool: { name?: string; type?: unknown; [k: string]: unknown }) => {
+        if (isAnthropicDefinedTool(tool)) {
+          if (tool.name) reserved.add(tool.name)
+          return tool
+        }
+        return {
+          ...tool,
+          name: tool.name ? prefixName(tool.name) : tool.name,
+        }
+      },
     )
   }
 
@@ -124,7 +168,11 @@ export function prefixToolNames(parsed: Record<string, unknown>): string {
       }) => {
         if (msg.content && Array.isArray(msg.content)) {
           msg.content = msg.content.map((block) => {
-            if (block.type === 'tool_use' && block.name) {
+            if (
+              block.type === 'tool_use' &&
+              block.name &&
+              !reserved.has(block.name)
+            ) {
               return { ...block, name: prefixName(block.name) }
             }
             return block
@@ -248,8 +296,10 @@ export function sanitizeSystemText(text: string): string {
   const paragraphs = text.split(/\n\n+/)
 
   const filtered = paragraphs.filter((paragraph) => {
-    if (paragraph.includes(OPENCODE_IDENTITY_PREFIX)) {
-      // If the paragraph contains the identity, drop it entirely
+    if (
+      OPENCODE_IDENTITY_PREFIXES.some((prefix) => paragraph.includes(prefix))
+    ) {
+      // If the paragraph contains the identity (V1 or V2 wording), drop it
       return false
     }
 
@@ -386,11 +436,21 @@ export function createStrippedStream(response: Response): Response {
       text = stripToolPrefix(text)
       controller.enqueue(encoder.encode(text))
     },
+    // Propagate a consumer cancel (e.g. the session was interrupted) to the
+    // upstream body so the HTTP connection is released instead of leaking.
+    cancel(reason) {
+      return reader.cancel(reason)
+    },
   })
+
+  // Stripping the prefix changes the byte length, so a copied content-length
+  // would be wrong.
+  const headers = new Headers(response.headers)
+  headers.delete('content-length')
 
   return new Response(stream, {
     status: response.status,
     statusText: response.statusText,
-    headers: response.headers,
+    headers,
   })
 }

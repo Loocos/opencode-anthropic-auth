@@ -15,13 +15,29 @@ An [OpenCode](https://github.com/anomalyco/opencode) plugin that provides Anthro
 
 ## Usage
 
-Add the plugin to your OpenCode configuration:
+The same package works with **OpenCode V1** and **OpenCode V2** — no separate
+install. Add it to your OpenCode configuration:
+
+**OpenCode V2** (`plugins`, plural):
+
+```json
+{
+  "plugins": ["opencode-anthropic-auth-loocos"]
+}
+```
+
+**OpenCode V1** (`plugin`, singular):
 
 ```json
 {
   "plugin": ["opencode-anthropic-auth-loocos"]
 }
 ```
+
+> [!NOTE]
+> OpenCode V2 normalizes a V1 `"plugin"` entry automatically, so an existing
+> config keeps working after the upgrade. See
+> [Upgrading to OpenCode V2](#upgrading-to-opencode-v2) for what changes.
 
 > [!TIP]
 > It is STRONGLY advised that you pin the plugin to a version. This will keep you from getting automatic updates; however, this will protect you from nefarious updates.
@@ -32,17 +48,62 @@ Add the plugin to your OpenCode configuration:
 
 ```json
 {
-  "plugin": ["opencode-anthropic-auth-loocos@1.13.0"]
+  "plugins": ["opencode-anthropic-auth-loocos@1.14.0"]
 }
 ```
+
+> [!IMPORTANT]
+> OpenCode V2 needs **1.14.0 or newer** — older versions only contain the V1
+> implementation and fail to load in V2. A bare package name stays on whatever
+> version V2 first installed, so pin `@1.14.0` (or run `opencode plugin update`).
 
 ## Authentication Methods
 
 The plugin provides three authentication options:
 
 - **Claude Pro/Max** - OAuth flow via `claude.ai` for Pro/Max subscribers. Uses your existing subscription at no additional API cost.
-- **Create an API Key** - OAuth flow via `console.anthropic.com` that creates an API key on your behalf.
-- **Manually enter API Key** - Standard API key entry for users who already have one.
+- **Create an API Key** - OAuth flow via `console.anthropic.com` that creates an API key on your behalf. *(V1 only.)*
+- **Manually enter API Key** - Standard API key entry for users who already have one. *(In V2 this is OpenCode's built-in Anthropic "API key" method.)*
+
+## Upgrading to OpenCode V2
+
+OpenCode V2 replaced the V1 plugin API (auth loaders and a custom `fetch`) with
+integrations, stored credentials and session hooks. The plugin ships both
+implementations in one package; OpenCode picks the right one. In V2:
+
+- **Sign in** with `opencode auth login` → *Anthropic* → **Claude Pro/Max**
+  (or from the desktop/TUI provider settings). Your V1 Claude login is
+  carried over by OpenCode's own migration, so you don't need to sign in again.
+- **Every Claude account is a regular OpenCode credential**, labeled by its
+  email. You can see, switch (`opencode auth switch`) and remove
+  (`opencode auth logout`) them in OpenCode itself — there is no separate
+  `accounts.json` pool in V2. Signing in again with another Claude account adds
+  it to the failover pool.
+- **Your V1 account pool is imported once, automatically.** On first start the
+  plugin copies the extra accounts from `accounts.json` into OpenCode (skipping
+  ones OpenCode already has) and keeps your active account active. To opt out,
+  load the plugin with an option:
+
+  ```jsonc
+  {
+    "plugins": [
+      { "package": "opencode-anthropic-auth-loocos", "options": { "importV1Accounts": false } }
+    ]
+  }
+  ```
+
+- **Failover works the same way** (same triggers, cooldowns, last-resort
+  retries); a working account is promoted by making it OpenCode's *active*
+  credential. OpenCode refreshes tokens itself (through this plugin), and an
+  account whose sign-in Claude rejected is flagged in OpenCode's UI as needing
+  a new sign-in.
+- API-key connections are left completely untouched.
+
+> [!WARNING]
+> Don't keep using V1 and V2 side by side with the same Claude accounts. Claude
+> rotates refresh tokens on every refresh, so whichever installation refreshes
+> first logs the other one out of that account (it then shows up as needing a
+> new sign-in).
 
 ## Multiple Accounts & Automatic Failover
 
@@ -130,6 +191,11 @@ decisions to stderr, e.g.:
 
 ### Where accounts are stored
 
+> [!NOTE]
+> This section describes **OpenCode V1**. In V2, accounts are ordinary
+> OpenCode credentials (see [Upgrading to OpenCode V2](#upgrading-to-opencode-v2));
+> the file below is only read once, to import your V1 pool.
+
 Accounts are stored in a plugin-owned JSON file (mode `0600`):
 
 - `$ANTHROPIC_ACCOUNTS_PATH` if set, otherwise
@@ -163,7 +229,7 @@ The plugin supports the following environment variables:
 |-----------------------------------|---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | `ANTHROPIC_BASE_URL`              | Override the API endpoint URL (e.g. for proxying). Must be a valid HTTP(S) URL.                                                                                                             |
 | `ANTHROPIC_INSECURE`              | Set to `1` or `true` to skip TLS certificate verification. Only effective when `ANTHROPIC_BASE_URL` is also set.                                                                            |
-| `ANTHROPIC_ACCOUNTS_PATH`         | Override the path to the multi-account store file. Defaults to `$XDG_DATA_HOME/opencode-anthropic-auth/accounts.json` (or `~/.local/share/...`).                                            |
+| `ANTHROPIC_ACCOUNTS_PATH`         | Override the path to the (V1) multi-account store file. Defaults to `$XDG_DATA_HOME/opencode-anthropic-auth/accounts.json` (or `~/.local/share/...`).                                       |
 | `ANTHROPIC_FAILOVER_DEBUG`        | Set to `1` or `true` to log multi-account candidate selection and failover decisions to stderr.                                                                                             |
 
 ## How It Works
@@ -183,7 +249,7 @@ For Claude Pro/Max authentication, the plugin:
 
 The Anthropic API for Max subscriptions has specific requirements for the system prompt to identify as Claude Code. The plugin rewrites the system prompt on each request using an **anchor-based** approach that minimizes what gets changed:
 
-1. **Identity swap** — The OpenCode identity line is removed and replaced with the Claude Code identity.
+1. **Identity swap** — The OpenCode identity line (V1: "You are OpenCode…", V2: "You are an AI agent running in OpenCode…") is removed and replaced with the Claude Code identity.
 2. **Paragraph removal by anchor** — Any paragraph containing a known URL anchor (e.g. `github.com/anomalyco/opencode`, `opencode.ai/docs`) is removed entirely. This is resilient to upstream rewording — as long as the anchor URL appears somewhere in the paragraph, the removal works regardless of surrounding text changes.
 3. **Inline text replacements** — Short branded strings inside paragraphs we want to keep are replaced (e.g. "OpenCode" → "the assistant" in the professional objectivity section).
 
