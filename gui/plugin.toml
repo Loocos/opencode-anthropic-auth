@@ -1,0 +1,8 @@
+#:schema ../node_modules/@opencode/plugin/gui-experimental/plugin.schema.json
+id = "opencode-anthropic-auth-loocos"
+name = "Claude project sign-in"
+version = "1.15.0"
+contract = "1.22"
+entry = "init.ts"
+description = "Connect Claude Pro/Max to the current local project from the composer."
+capabilities = ["server-write"]

@@ -27,6 +27,7 @@ import {
   PROVIDER_ID,
 } from './credentials.ts'
 import { importV1Accounts } from './import.ts'
+import { registerProjectLogins } from './project.ts'
 import { createRequestHandler } from './request.ts'
 
 export async function setupV2(ctx: Plugin.Context): Promise<Plugin.Cleanup> {
@@ -38,13 +39,30 @@ export async function setupV2(ctx: Plugin.Context): Promise<Plugin.Cleanup> {
   await ctx.integration.transform((editor) => {
     editor.method.update(claudeProMaxMethod(ctx, deadTokens))
   })
+  const controller = new AbortController()
+  const project = await registerProjectLogins(
+    ctx,
+    deadTokens,
+    controller.signal,
+  )
 
   // 2) Subscription usage isn't billed per token: zero Anthropic costs while a
   // Claude sign-in is the active connection.
-  const billing = {
-    subscription: (await activeOAuthConnection(ctx)) !== undefined,
-  }
+  const subscriptionActive = async () =>
+    project.pinned.anthropic || (await activeOAuthConnection(ctx)) !== undefined
+  const billing = { subscription: await subscriptionActive() }
   await ctx.model.transform((editor) => {
+    if (project.pinned.openai) {
+      for (const model of editor.list('openai')) {
+        editor.update(model.providerID, model.id, (draft) => {
+          draft.cost = []
+          draft.settings = {
+            ...draft.settings,
+            compaction: { type: 'summary' },
+          }
+        })
+      }
+    }
     if (!billing.subscription) return
     for (const model of editor.list(PROVIDER_ID)) {
       editor.update(model.providerID, model.id, (draft) => {
@@ -53,14 +71,18 @@ export async function setupV2(ctx: Plugin.Context): Promise<Plugin.Cleanup> {
     }
   })
 
-  const controller = new AbortController()
   void (async () => {
     for await (const event of ctx.event.subscribe({
       types: ['credential.switched', 'credential.updated'],
       signal: controller.signal,
     })) {
-      if (event.data.integrationID !== INTEGRATION_ID) continue
-      const subscription = (await activeOAuthConnection(ctx)) !== undefined
+      await project.changed(event.data.integrationID)
+      if (
+        event.data.integrationID !== INTEGRATION_ID &&
+        event.data.integrationID !== project.scope.anthropic
+      )
+        continue
+      const subscription = await subscriptionActive()
       if (subscription === billing.subscription) continue
       billing.subscription = subscription
       await ctx.model.reload()
@@ -73,7 +95,7 @@ export async function setupV2(ctx: Plugin.Context): Promise<Plugin.Cleanup> {
   // 3) Claude Code request shape + multi-account failover.
   await ctx.session.hook(
     'http.request',
-    createRequestHandler(ctx, { cooldowns, deadTokens }),
+    createRequestHandler(ctx, { cooldowns, deadTokens, project }),
     {
       providerID: PROVIDER_ID,
     },
@@ -82,7 +104,8 @@ export async function setupV2(ctx: Plugin.Context): Promise<Plugin.Cleanup> {
   // 4) One-time import of the V1 account pool, in the background so it never
   // delays OpenCode's startup.
   setTimeout(() => {
-    if (!controller.signal.aborted) void importV1Accounts(ctx)
+    if (!controller.signal.aborted && !project.pinned.anthropic)
+      void importV1Accounts(ctx)
   }, 0)
 
   return () => controller.abort()

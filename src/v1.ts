@@ -10,6 +10,12 @@ import { AccountStore, computeCooldownUntil } from './accounts.ts'
 import { authorize, exchange } from './auth.ts'
 import { debugLog, inspectStream, isFailoverStatus } from './failover.ts'
 import { fetchAccountProfile } from './profile.ts'
+import {
+  ensureGitignored,
+  findProjectAuthPath,
+  type ProjectRoots,
+  resolveProjectAuthWritePath,
+} from './project-auth.ts'
 import { refreshAccessToken } from './refresh.ts'
 import {
   createStrippedStream,
@@ -19,6 +25,62 @@ import {
   rewriteUrl,
   setOAuthHeaders,
 } from './transform.ts'
+
+type LoginCredentials = {
+  refresh: string
+  access: string
+  expires: number
+  email?: string
+}
+
+/** OpenCode's stored credential for the `anthropic` provider. */
+type OpenCodeAuth = {
+  type: string
+  access?: string
+  refresh?: string
+  expires?: number
+}
+
+/**
+ * Resolve the account email for a fresh login: taken from the token response
+ * when present, otherwise from the OAuth profile endpoint (best-effort).
+ */
+async function resolveLoginEmail(
+  credentials: LoginCredentials,
+): Promise<string | undefined> {
+  if (credentials.email) return credentials.email
+  const profile = await fetchAccountProfile(credentials.access)
+  return profile?.email
+}
+
+/**
+ * Persist a project-scoped login to `<project>/.opencode/anthropic-auth.json`
+ * and mark it the project's first-choice account. Unlike the global
+ * `storeLoginAccount`, this is NOT best-effort: the file is the whole point of
+ * the login, so any failure propagates and the login is reported as failed.
+ */
+async function storeProjectLoginAccount(
+  credentials: LoginCredentials,
+  roots: ProjectRoots,
+): Promise<string> {
+  const path = resolveProjectAuthWritePath(roots)
+  if (!path) {
+    throw new Error('No project directory available for a project-only login')
+  }
+  const email = await resolveLoginEmail(credentials)
+  const store = new AccountStore(path)
+  store.add({
+    refresh: credentials.refresh,
+    access: credentials.access,
+    expires: credentials.expires,
+    email,
+  })
+  // The latest project login is tried first; any other accounts already in the
+  // file remain as project-level failover.
+  store.setPrimaryByRefresh(credentials.refresh)
+  ensureGitignored(path)
+  return path
+}
 
 /**
  * Add a freshly-authenticated login to the plugin's account store so it joins
@@ -33,18 +95,9 @@ import {
  * request before this login — the SDK exposes no way to read OpenCode's current
  * credential here, so such an unused account can't be captured at login time.
  */
-async function storeLoginAccount(credentials: {
-  refresh: string
-  access: string
-  expires: number
-  email?: string
-}): Promise<void> {
+async function storeLoginAccount(credentials: LoginCredentials): Promise<void> {
   try {
-    let email = credentials.email
-    if (!email) {
-      const profile = await fetchAccountProfile(credentials.access)
-      email = profile?.email
-    }
+    const email = await resolveLoginEmail(credentials)
     const store = new AccountStore()
     store.add({
       refresh: credentials.refresh,
@@ -101,7 +154,20 @@ const INJECTED_MODELS = [
   },
 ]
 
-export const AnthropicAuthPlugin: Plugin = async ({ client }) => {
+export const AnthropicAuthPlugin: Plugin = async ({
+  client,
+  directory,
+  worktree,
+}) => {
+  // The project this plugin instance serves. Used to look for a project-scoped
+  // auth file (`<project>/.opencode/anthropic-auth.json`) on every request.
+  const projectRoots: ProjectRoots = { directory, worktree }
+
+  // Live accessor for OpenCode's GLOBAL `anthropic` credential, captured when
+  // the loader runs. A project-only login uses it to hand OpenCode back the
+  // credential it already holds, so the login doesn't overwrite the global one.
+  let globalGetAuth: (() => Promise<OpenCodeAuth>) | undefined
+
   return {
     provider: {
       id: 'anthropic',
@@ -120,14 +186,10 @@ export const AnthropicAuthPlugin: Plugin = async ({ client }) => {
     auth: {
       provider: 'anthropic',
       async loader(
-        getAuth: () => Promise<{
-          type: string
-          access?: string
-          refresh?: string
-          expires?: number
-        }>,
+        getAuth: () => Promise<OpenCodeAuth>,
         provider: { models: Record<string, { cost: unknown }> },
       ) {
+        globalGetAuth = getAuth
         const auth = await getAuth()
         if (auth.type === 'oauth') {
           // zero out cost for max plan
@@ -142,7 +204,10 @@ export const AnthropicAuthPlugin: Plugin = async ({ client }) => {
             }
           }
 
-          const store = new AccountStore()
+          // The GLOBAL pool. Which store a request uses is decided per request:
+          // a project auth file (if present) takes over entirely, so every
+          // helper below takes the store it should operate on explicitly.
+          const globalStore = new AccountStore()
 
           type Tokens = { access: string; refresh: string; expires: number }
           type Candidate = {
@@ -170,8 +235,12 @@ export const AnthropicAuthPlugin: Plugin = async ({ client }) => {
            * OpenCode, otherwise update the plugin-owned account store. For the
            * primary we ALSO update its stored copy (matched by the pre-rotation
            * refresh token) so the account stays usable after it's demoted.
+           *
+           * Project accounts are never the primary (`PRIMARY_ID`), so a project
+           * request only ever writes to its own project file here.
            */
           async function persistTokens(
+            store: AccountStore,
             id: string,
             tokens: { refresh: string; access: string; expires: number },
             oldRefresh?: string,
@@ -193,12 +262,15 @@ export const AnthropicAuthPlugin: Plugin = async ({ client }) => {
            * if necessary. Deduplicates concurrent refreshes per id. Returns the
            * full token set so a working account can be promoted to primary.
            */
-          async function ensureFreshTokens(candidate: {
-            id: string
-            refresh: string
-            access: string
-            expires: number
-          }): Promise<Tokens> {
+          async function ensureFreshTokens(
+            store: AccountStore,
+            candidate: {
+              id: string
+              refresh: string
+              access: string
+              expires: number
+            },
+          ): Promise<Tokens> {
             if (
               candidate.access &&
               candidate.expires &&
@@ -221,7 +293,12 @@ export const AnthropicAuthPlugin: Plugin = async ({ client }) => {
             if (!inflight) {
               inflight = (async () => {
                 const tokens = await refreshAccessToken(candidate.refresh)
-                await persistTokens(candidate.id, tokens, candidate.refresh)
+                await persistTokens(
+                  store,
+                  candidate.id,
+                  tokens,
+                  candidate.refresh,
+                )
                 return tokens
               })().finally(() => {
                 refreshPromises.delete(key)
@@ -241,7 +318,7 @@ export const AnthropicAuthPlugin: Plugin = async ({ client }) => {
            * persisted it into the pool (see `addIfAbsent` above), so it stays
            * available for future failover once any cooldown lapses.
            */
-          async function promoteToPrimary(tokens: Tokens) {
+          async function promoteToPrimary(store: AccountStore, tokens: Tokens) {
             try {
               // biome-ignore lint/suspicious/noExplicitAny: SDK types don't expose auth.set
               await (client as any).auth.set({
@@ -268,7 +345,11 @@ export const AnthropicAuthPlugin: Plugin = async ({ client }) => {
            * already-valid access token from the just-served request (no extra
            * refresh). Runs at most once per account per session; never throws.
            */
-          async function enrichEmail(refresh: string, accessToken: string) {
+          async function enrichEmail(
+            store: AccountStore,
+            refresh: string,
+            accessToken: string,
+          ) {
             if (!refresh || !accessToken || enrichAttempted.has(refresh)) return
             enrichAttempted.add(refresh)
             // Only hit the profile endpoint if there's actually a store account
@@ -301,17 +382,29 @@ export const AnthropicAuthPlugin: Plugin = async ({ client }) => {
            * them rather than surfacing an error and waiting for the user. A
            * cooldown may be stale (e.g. based on an over-long Retry-After), and
            * trying is strictly better than blocking.
+           *
+           * For a PROJECT store there is no OpenCode-slot primary (`current` is
+           * empty, so tier 1 is skipped); the account flagged `primary` in the
+           * project file — the latest project login — is simply tried first.
            */
-          function buildCandidates(current: {
-            refresh?: string
-            access?: string
-            expires?: number
-          }): Candidate[] {
+          function buildCandidates(
+            store: AccountStore,
+            current: {
+              refresh?: string
+              access?: string
+              expires?: number
+            },
+            project = false,
+          ): Candidate[] {
             const candidates: Candidate[] = []
             const seen = new Set<string>()
 
             const now = Date.now()
             const all = store.list()
+            if (project) {
+              // Stable sort: the flagged primary first, file order otherwise.
+              all.sort((a, b) => Number(!!b.primary) - Number(!!a.primary))
+            }
 
             // The primary's store twin (persisted up-front by the fetch handler)
             // carries the cooldown set by markFailover when the primary is
@@ -384,6 +477,7 @@ export const AnthropicAuthPlugin: Plugin = async ({ client }) => {
            * be silently dropped.
            */
           function markFailover(
+            store: AccountStore,
             candidate: { id: string; refresh: string },
             refresh: string,
             until: number,
@@ -402,6 +496,27 @@ export const AnthropicAuthPlugin: Plugin = async ({ client }) => {
               const current = await getAuth()
               if (current.type !== 'oauth') return fetch(input, init)
 
+              // A project auth file (`<project>/.opencode/anthropic-auth.json`)
+              // takes over completely: only its accounts are used, OpenCode's
+              // global credential and the global pool are left untouched, and
+              // there is no fallback to them. Checked on every request so a file
+              // added (or removed) mid-session applies immediately.
+              const projectPath = findProjectAuthPath(projectRoots)
+              const projectStore = projectPath
+                ? new AccountStore(projectPath)
+                : undefined
+              if (projectPath && projectStore?.list().length === 0) {
+                // Pinned means pinned: an unusable project file must not
+                // silently fall back to (and bill) the global account.
+                throw new Error(
+                  `Project auth file ${projectPath} has no valid accounts. ` +
+                    'Fix it, or delete it to use the global login.',
+                )
+              }
+              const store = projectStore ?? globalStore
+              if (projectPath)
+                debugLog(`using project auth file ${projectPath}`)
+
               // Persist OpenCode's current credential into the pool the first
               // time we see it, THEN flag it primary. Persisting up-front is what
               // stops the "prior account lost on new login" case: a later login
@@ -409,7 +524,8 @@ export const AnthropicAuthPlugin: Plugin = async ({ client }) => {
               // account — either way it survives in the pool and keeps taking
               // part in failover. Insert-only, so an already-stored account (and
               // its cooldown) is untouched; safe to call on every request.
-              if (current.refresh) {
+              // (Skipped for project requests, which never use the global slot.)
+              if (!projectStore && current.refresh) {
                 store.addIfAbsent({
                   refresh: current.refresh,
                   access: current.access ?? '',
@@ -418,7 +534,9 @@ export const AnthropicAuthPlugin: Plugin = async ({ client }) => {
                 store.setPrimaryByRefresh(current.refresh)
               }
 
-              const candidates = buildCandidates(current)
+              const candidates = projectStore
+                ? buildCandidates(store, {}, true)
+                : buildCandidates(store, current)
               debugLog(
                 `request: ${candidates.length} candidate account(s)`,
                 candidates.map((c) =>
@@ -459,7 +577,7 @@ export const AnthropicAuthPlugin: Plugin = async ({ client }) => {
                 // account down and move on to the next candidate.
                 let tokens: Tokens
                 try {
-                  tokens = await ensureFreshTokens(candidate)
+                  tokens = await ensureFreshTokens(store, candidate)
                 } catch (error) {
                   lastError = error
                   const reason =
@@ -469,6 +587,7 @@ export const AnthropicAuthPlugin: Plugin = async ({ client }) => {
                   // FAILED, so no rotation happened and `candidate.refresh` is
                   // still the token the store twin holds.
                   markFailover(
+                    store,
                     candidate,
                     candidate.refresh,
                     Date.now() + 60 * 60_000,
@@ -504,16 +623,18 @@ export const AnthropicAuthPlugin: Plugin = async ({ client }) => {
                 }
 
                 // Mark this candidate successful: promote (self-heal) + label.
+                // Promotion rewrites OpenCode's GLOBAL slot, so it never happens
+                // for project accounts — they just serve the request.
                 const onSuccess = async () => {
-                  if (!isPrimary) {
-                    await promoteToPrimary(tokens)
+                  if (!isPrimary && !projectStore) {
+                    await promoteToPrimary(store, tokens)
                     debugLog(`account ${tag}: OK → promoted to primary`)
                   } else {
                     debugLog(`account ${tag}: OK`)
                   }
                   if (!candidate.email) {
                     // Match by the (possibly rotated) current refresh token.
-                    void enrichEmail(tokens.refresh, tokens.access)
+                    void enrichEmail(store, tokens.refresh, tokens.access)
                   }
                 }
 
@@ -522,6 +643,7 @@ export const AnthropicAuthPlugin: Plugin = async ({ client }) => {
                 // ones are cooled down and we move on.
                 if (isFailoverStatus(response.status)) {
                   markFailover(
+                    store,
                     candidate,
                     // Post-rotation token: the store twin was moved onto it if
                     // ensureFreshTokens refreshed the primary above.
@@ -571,6 +693,7 @@ export const AnthropicAuthPlugin: Plugin = async ({ client }) => {
 
                   if (isError) {
                     markFailover(
+                      store,
                       candidate,
                       // Post-rotation token (see the HTTP-error path above).
                       tokens.refresh,
@@ -617,6 +740,14 @@ export const AnthropicAuthPlugin: Plugin = async ({ client }) => {
               // loop). Surface that error rather than a stale/misleading body.
               if (lastError) {
                 debugLog('all candidates exhausted → throwing last error')
+                if (projectPath && lastError instanceof Error) {
+                  // Make it obvious WHY a working global login isn't being used.
+                  throw new Error(
+                    `${lastError.message} (using project auth file ${projectPath}; ` +
+                      'delete it to use the global login)',
+                    { cause: lastError },
+                  )
+                }
                 throw lastError
               }
               // No candidates at all (no refresh token) — plain pass-through.
@@ -657,6 +788,59 @@ export const AnthropicAuthPlugin: Plugin = async ({ client }) => {
                   await storeLoginAccount(credentials)
                 }
                 return credentials
+              },
+            }
+          },
+        },
+        {
+          label: 'Claude Pro/Max (this project only)',
+          type: 'oauth',
+          authorize: async () => {
+            const result = await authorize('max')
+            return {
+              url: result.url,
+              instructions: 'Paste the authorization code here:',
+              method: 'code',
+              callback: async (code: string) => {
+                const credentials = await exchange(
+                  code,
+                  result.verifier,
+                  result.redirectUri,
+                  result.state,
+                )
+                if (credentials.type !== 'success') return credentials
+
+                // V1 persists the callback result globally. Without an existing
+                // OAuth credential to return, never expose the project tokens.
+                const existing = await globalGetAuth?.().catch(() => undefined)
+                if (
+                  existing?.type !== 'oauth' ||
+                  !existing.refresh ||
+                  !existing.access ||
+                  typeof existing.expires !== 'number'
+                ) {
+                  return { type: 'failed' as const }
+                }
+                try {
+                  const path = await storeProjectLoginAccount(
+                    credentials,
+                    projectRoots,
+                  )
+                  debugLog(`project login saved → ${path}`)
+                } catch (error) {
+                  debugLog(
+                    'project login failed to save →',
+                    error instanceof Error ? error.message : String(error),
+                  )
+                  return { type: 'failed' as const }
+                }
+
+                return {
+                  type: 'success' as const,
+                  refresh: existing.refresh,
+                  access: existing.access,
+                  expires: existing.expires,
+                }
               },
             }
           },

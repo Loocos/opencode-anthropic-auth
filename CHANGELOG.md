@@ -3,6 +3,14 @@
 > Forked from [`@ex-machina/opencode-anthropic-auth`](https://github.com/ex-machina-co/opencode-anthropic-auth).
 > Entries below version 1.9.0 are from the upstream project.
 
+## 1.15.0
+
+### Minor Changes
+
+- Connect Claude Pro/Max from the OpenCode Desktop composer toolbar or its **+** menu. The optional GUI requires contract 1.22 and `server-write`. It confirms the project and cancels pending sign-in if you switch projects before submitting your code.
+- Add project-only Claude and ChatGPT logins on OpenCode V2. Each worktree has separate credentials. Use `projectOnlyRoots` to require project logins under selected folders and prevent fallback to shared accounts.
+- On OpenCode V1, Claude project sign-ins use `.opencode/anthropic-auth.json` and require an existing global Claude login. Keep that file out of Git. Sign in again when moving to V2.
+
 ## 1.14.0
 
 ### Minor Changes

@@ -48,20 +48,22 @@ install. Add it to your OpenCode configuration:
 
 ```json
 {
-  "plugins": ["opencode-anthropic-auth-loocos@1.14.0"]
+  "plugins": ["opencode-anthropic-auth-loocos@1.15.0"]
 }
 ```
 
 > [!IMPORTANT]
 > OpenCode V2 needs **1.14.0 or newer** — older versions only contain the V1
 > implementation and fail to load in V2. A bare package name stays on whatever
-> version V2 first installed, so pin `@1.14.0` (or run `opencode plugin update`).
+> version V2 first installed, so pin `@1.15.0` (or run `opencode plugin update`).
 
 ## Authentication Methods
 
-The plugin provides three authentication options:
+The plugin provides these authentication options:
 
 - **Claude Pro/Max** - OAuth flow via `claude.ai` for Pro/Max subscribers. Uses your existing subscription at no additional API cost.
+- **Claude Pro/Max (this project only)** - A separate subscription for the current project.
+- **ChatGPT (this project only)** - Sign in with a ChatGPT subscription for the current project. *(V2 only.)*
 - **Create an API Key** - OAuth flow via `console.anthropic.com` that creates an API key on your behalf. *(V1 only.)*
 - **Manually enter API Key** - Standard API key entry for users who already have one. *(In V2 this is OpenCode's built-in Anthropic "API key" method.)*
 
@@ -71,7 +73,7 @@ OpenCode V2 replaced the V1 plugin API (auth loaders and a custom `fetch`) with
 integrations, stored credentials and session hooks. The plugin ships both
 implementations in one package; OpenCode picks the right one. In V2:
 
-- **Sign in** with `opencode auth login` → *Anthropic* → **Claude Pro/Max**
+- **For global use**, sign in with `opencode auth login` → *Anthropic* → **Claude Pro/Max**
   (or from the desktop/TUI provider settings). Your V1 Claude login is
   carried over by OpenCode's own migration, so you don't need to sign in again.
 - **Every Claude account is a regular OpenCode credential**, labeled by its
@@ -92,12 +94,12 @@ implementations in one package; OpenCode picks the right one. In V2:
   }
   ```
 
-- **Failover works the same way** (same triggers, cooldowns, last-resort
+- **Global failover works the same way** (same triggers, cooldowns, last-resort
   retries); a working account is promoted by making it OpenCode's *active*
   credential. OpenCode refreshes tokens itself (through this plugin), and an
   account whose sign-in Claude rejected is flagged in OpenCode's UI as needing
   a new sign-in.
-- API-key connections are left completely untouched.
+- To keep subscriptions separate, use [Per-Project Account](#per-project-account) instead.
 
 > [!WARNING]
 > Don't keep using V1 and V2 side by side with the same Claude accounts. Claude
@@ -220,6 +222,120 @@ example:
 To remove an account, delete its entry from that file (or delete the file to
 reset the pool). The account marked `primary` mirrors OpenCode's own credential
 store and updates automatically as accounts rotate.
+
+## Per-Project Account
+
+### OpenCode V2: ChatGPT and Claude
+
+Available in **1.15.0**. In OpenCode Desktop 2.6.6 (GUI contract 1.22), enable
+**Claude project sign-in** under **Settings → Extensions → Plugins**. The GUI
+part needs `server-write` to start, complete and cancel a local OpenCode sign-in.
+
+1. Open a local project. Click **+ Claude** on the composer toolbar or select
+   **+ → Connect Claude to this project** in the composer menu.
+2. Check the project name and sign in to Claude in your browser. Paste the
+   complete code into the masked sign-in dialog. Keep the same project open.
+3. Choose a Claude model in the model picker. The toolbar also works when the
+   picker has no connection button.
+
+The GUI sends the code to the local OpenCode server for that project. It does
+not save credentials or change the global login. Use the built-in integration
+picker for ChatGPT, remote projects, older clients, or if you prefer to leave
+the GUI part disabled.
+
+From the project, open `/connect` or `opencode auth login`. Choose **ChatGPT (this
+project only)** or **Claude Pro/Max (this project only)**, check the project name
+and sign in with the intended company account. These are separate entries in the
+integration picker, not methods on the shared OpenAI and Anthropic entries.
+Select the usual `openai/...` or `anthropic/...` model. Claude Agent uses a
+separate Claude Code login and isn't managed by these entries.
+
+V2 stores credentials in its own database under separate integrations keyed by
+the absolute worktree root (or project directory outside Git). Subdirectories
+of a worktree share the login. Other clones, linked worktrees and moved projects
+need their own login. No tokens are written to the checkout. The active project
+account is the only one used, even on refresh failure or a rate limit. Switch or
+remove it via the matching project entry in `/connect`.
+
+By default, providers without a project login use the global account. To prevent
+this even before signing in or after removing the last project account, list
+absolute company directories in `projectOnlyRoots`. This also hides the shared
+OpenAI, Anthropic and Claude Agent entries there. Each project under a root signs in separately.
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "plugins": [{
+    "package": "file:///D:/tools/opencode-anthropic-auth",
+    "options": {
+      "projectOnlyRoots": ["D:/work/company-a", "D:/work/company-b"],
+      "importV1Accounts": false
+    }
+  }]
+}
+```
+
+If the V1 project file below exists, V2 requires a new Claude project login
+instead of silently using the global subscription. It does not import that file.
+`importV1Accounts` controls only the old **global** failover pool.
+
+### OpenCode V1: Claude only
+
+A project can use its **own** Claude account instead of your global login — for
+example a work project billed to a work subscription while everything else uses
+your personal one.
+
+If `<project>/.opencode/anthropic-auth.json` exists, every request made from
+that project uses the account(s) in it. If it doesn't exist, the global login
+(and the account pool above) is used exactly as before.
+
+#### Adding a project account
+
+Run the **Claude Pro/Max (this project only)** login method from inside the
+project (`/connect` or `opencode auth login`, then pick **Anthropic**). The
+login is written to the project's `.opencode/anthropic-auth.json` and your global
+login is left unchanged. Run it again with a different Claude account to add a
+second project account; the most recent login is tried first.
+
+The file is created at the git worktree root (or the folder OpenCode was started
+in, outside a git repo), and the plugin adds it to `.opencode/.gitignore` so the
+tokens can't be committed by accident. If you create or copy the file yourself,
+**make sure it is git-ignored.**
+
+You can also create the file by hand. It uses the same format as the global
+`accounts.json` (see [Where accounts are stored](#where-accounts-are-stored)) —
+copy an entry from there, or write one with a valid `refresh` token:
+
+```json
+{
+  "version": 1,
+  "accounts": [
+    { "id": "work", "label": "me@work.com", "email": "me@work.com", "refresh": "…", "access": "", "expires": 0 }
+  ]
+}
+```
+
+A subfolder's own `.opencode/anthropic-auth.json` takes precedence over the one
+at the worktree root. The file is checked on every request, so adding or
+deleting it takes effect without restarting OpenCode. To go back to the global
+login for a project, delete the file.
+
+#### How it behaves
+
+- **Pinned, no fallback.** A project with an auth file only ever uses the
+  accounts in that file. If they are all rate-limited or fail, the error is
+  surfaced rather than silently falling back to a global account — so a project
+  can't bill the wrong subscription. Failover still works *between* accounts
+  listed in the same project file. If the file exists but contains no valid
+  accounts, requests fail with an error naming the file.
+- **Global is untouched.** Token refreshes, cooldowns and failover are saved to
+  the project file only; OpenCode's global credential and `accounts.json` are
+  not read or modified for those requests.
+- **Keep a global Claude Pro/Max login too.** The plugin only takes over
+  requests while OpenCode's global `anthropic` credential is a Claude Pro/Max
+  login (not an API key); the project file then overrides it for that project.
+  If no global login is known, the V1 project-only method fails instead of
+  exposing the new credentials globally. V2 has no such prerequisite.
 
 ## Configuration
 
