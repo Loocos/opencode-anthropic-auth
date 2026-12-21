@@ -19,6 +19,7 @@ import {
   INTEGRATION_ID,
   listOAuthConnections,
 } from './credentials.ts'
+import type { registerProjectLogins } from './project.ts'
 
 /** A dead refresh token won't recover soon: keep the account aside this long. */
 const DEAD_ACCOUNT_COOLDOWN_MS = 60 * 60_000
@@ -28,6 +29,7 @@ export type RequestContext = Pick<Plugin.Context, 'integration' | 'credential'>
 export type RequestState = {
   cooldowns: Cooldowns
   deadTokens: DeadRefreshTokens
+  project: Awaited<ReturnType<typeof registerProjectLogins>>
 }
 
 /**
@@ -149,12 +151,13 @@ export function createRequestHandler(
 
   /** Report a dead sign-in in OpenCode's UI (best-effort). */
   async function reportNeedsAuth(
+    integrationID: string,
     connection: CredentialConnection,
     message: string,
   ) {
     try {
       await ctx.integration.connection.status({
-        integrationID: INTEGRATION_ID,
+        integrationID,
         connection,
         status: {
           status: 'needs_auth',
@@ -166,11 +169,14 @@ export function createRequestHandler(
     }
   }
 
-  async function clearStatus(connection: CredentialConnection) {
+  async function clearStatus(
+    integrationID: string,
+    connection: CredentialConnection,
+  ) {
     if (!connection.status) return
     try {
       await ctx.integration.connection.status({
-        integrationID: INTEGRATION_ID,
+        integrationID,
         connection,
         status: undefined,
       })
@@ -193,16 +199,24 @@ export function createRequestHandler(
   }
 
   return async (event) => {
-    const active = await activeOAuthConnection(ctx)
+    const projectID = state.project.scope.anthropic
+    const local = await ctx.integration.connection.active(projectID)
+    const pinned = !!local || state.project.pinned.anthropic
+    if (pinned && (local?.type !== 'credential' || local.method !== 'oauth')) {
+      throw new Error(
+        'Connect Claude Pro/Max (this project only) before using Claude here.',
+      )
+    }
+    const integrationID = pinned ? projectID : INTEGRATION_ID
+    const active =
+      local?.type === 'credential' ? local : await activeOAuthConnection(ctx)
     // API key, environment variable, or nothing: not ours.
     if (!active) return
 
     const request = event.request
-    const candidates = orderCandidates(
-      active,
-      await listOAuthConnections(ctx),
-      cooldowns,
-    )
+    const candidates = pinned
+      ? [active]
+      : orderCandidates(active, await listOAuthConnections(ctx), cooldowns)
     debugLog(
       `request (${event.kind}): ${candidates.length} candidate account(s)`,
       candidates.map((c) => c.label),
@@ -250,7 +264,7 @@ export function createRequestHandler(
           isDeadRefreshToken(error) ||
           /Token refresh failed: 4\d\d/.test(reason)
         ) {
-          void reportNeedsAuth(candidate, reason)
+          void reportNeedsAuth(integrationID, candidate, reason)
         }
         debugLog(
           `account ${tag}: token unavailable → ${reason}`,
@@ -280,7 +294,7 @@ export function createRequestHandler(
 
       const onSuccess = async () => {
         cooldowns.clear(candidate.id)
-        void clearStatus(candidate)
+        void clearStatus(integrationID, candidate)
         if (!isActive) {
           await promote(candidate)
           debugLog(`account ${tag}: OK → promoted to active`)

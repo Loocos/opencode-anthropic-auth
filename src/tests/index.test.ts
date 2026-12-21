@@ -8,7 +8,13 @@ import {
   mock,
   test,
 } from 'bun:test'
-import { mkdtempSync, rmSync } from 'node:fs'
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { AccountStore } from '../accounts'
@@ -96,10 +102,14 @@ function fireConcurrentFetches(result: { fetch: typeof fetch }) {
   )
 }
 
-async function getPlugin(client?: ReturnType<typeof createMockClient>) {
+async function getPlugin(
+  client?: ReturnType<typeof createMockClient>,
+  roots: { directory?: string; worktree?: string } = {},
+) {
   return (await AnthropicAuthPlugin({
     // @ts-expect-error: minimal mock for testing
     client: client ?? createMockClient(),
+    ...roots,
   })) as Promise<any>
 }
 
@@ -191,9 +201,9 @@ describe('provider hook', () => {
 })
 
 describe('auth.methods', () => {
-  test('has three auth methods (no separate failover option)', async () => {
+  test('has four auth methods (no separate failover option)', async () => {
     const plugin = await getPlugin()
-    expect(plugin.auth.methods).toHaveLength(3)
+    expect(plugin.auth.methods).toHaveLength(4)
     // The failover flow is transparent — there is no dedicated method for it.
     const labels = plugin.auth.methods.map((m: any) => m.label)
     expect(labels).not.toContain('Add another Claude account (failover)')
@@ -207,17 +217,25 @@ describe('auth.methods', () => {
     expect(method.authorize).toBeFunction()
   })
 
-  test('second method is Create an API Key OAuth with code flow', async () => {
+  test('second method is Claude Pro/Max for this project only', async () => {
     const plugin = await getPlugin()
     const method = plugin.auth.methods[1]
+    expect(method.label).toBe('Claude Pro/Max (this project only)')
+    expect(method.type).toBe('oauth')
+    expect(method.authorize).toBeFunction()
+  })
+
+  test('third method is Create an API Key OAuth with code flow', async () => {
+    const plugin = await getPlugin()
+    const method = plugin.auth.methods[2]
     expect(method.label).toBe('Create an API Key')
     expect(method.type).toBe('oauth')
     expect(method.authorize).toBeFunction()
   })
 
-  test('third method is manual API key', async () => {
+  test('fourth method is manual API key', async () => {
     const plugin = await getPlugin()
-    const method = plugin.auth.methods[2]
+    const method = plugin.auth.methods[3]
     expect(method.label).toBe('Manually enter API Key')
     expect(method.type).toBe('api')
     expect(method.provider).toBe('anthropic')
@@ -1399,5 +1417,368 @@ describe('multi-account failover', () => {
     const after = new AccountStore(storePath).list()
     const primary = after.find((a) => a.primary)
     expect(primary?.refresh).toBe('second-refresh')
+  })
+})
+
+describe('project auth file', () => {
+  const originalFetch = globalThis.fetch
+  let projectDir: string
+  let projectAuthPath: string
+  let globalStorePath: string
+
+  beforeEach(() => {
+    projectDir = mkdtempSync(join(tmpdir(), 'project-auth-'))
+    projectAuthPath = join(projectDir, '.opencode', 'anthropic-auth.json')
+    globalStorePath = process.env.ANTHROPIC_ACCOUNTS_PATH as string
+  })
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch
+    rmSync(projectDir, { recursive: true, force: true })
+  })
+
+  /** The global (OpenCode slot) credential, with a valid token. */
+  function globalAuth() {
+    return {
+      type: 'oauth' as const,
+      access: 'global-access',
+      refresh: 'global-refresh',
+      expires: Date.now() + 100_000,
+    }
+  }
+
+  /** Seed the project auth file with one account. */
+  function seedProject(
+    input: { refresh?: string; access?: string; expires?: number } = {},
+  ) {
+    return new AccountStore(projectAuthPath).add({
+      refresh: input.refresh ?? 'project-refresh',
+      access: input.access ?? 'project-access',
+      expires: input.expires ?? Date.now() + 100_000,
+    })
+  }
+
+  /** Record the bearer token of every /v1/messages call; reply with `respond`. */
+  function mockMessages(
+    respond: (auth: string) => Response = () =>
+      new Response(null, { status: 200 }),
+  ) {
+    const authHeaders: string[] = []
+    globalThis.fetch = mock((input: any, init: any) => {
+      const url = extractUrl(input)
+      if (url.includes('/v1/messages')) {
+        const auth = (init?.headers as Headers).get('authorization') ?? ''
+        authHeaders.push(auth)
+        return Promise.resolve(respond(auth))
+      }
+      return Promise.resolve(new Response(null, { status: 200 }))
+    }) as unknown as typeof fetch
+    return authHeaders
+  }
+
+  async function loaderFor(
+    roots: { directory?: string; worktree?: string },
+    client = createMockClient(),
+  ) {
+    const plugin = await getPlugin(client, roots)
+    const result = await plugin.auth.loader(
+      () => Promise.resolve(globalAuth()),
+      { models: {} },
+    )
+    return { plugin, result, client }
+  }
+
+  test('uses the global login when the project has no auth file', async () => {
+    const authHeaders = mockMessages()
+    const { result } = await loaderFor({ directory: projectDir })
+
+    await result.fetch(MESSAGES_URL, EMPTY_POST)
+
+    expect(authHeaders).toHaveLength(1)
+    expect(authHeaders[0]).toContain('global-access')
+  })
+
+  test('uses the project account instead of the global one when the file exists', async () => {
+    seedProject()
+    const authHeaders = mockMessages()
+    const { result, client } = await loaderFor({ directory: projectDir })
+
+    const response = await result.fetch(MESSAGES_URL, EMPTY_POST)
+    expect(response.status).toBe(200)
+
+    expect(authHeaders).toHaveLength(1)
+    expect(authHeaders[0]).toContain('project-access')
+    expect(authHeaders[0]).not.toContain('global-access')
+
+    // The global slot and the global pool are left completely untouched.
+    expect(client.auth.set).not.toHaveBeenCalled()
+    expect(new AccountStore(globalStorePath).list()).toHaveLength(0)
+  })
+
+  test('finds the project file at the worktree root when started in a subfolder', async () => {
+    seedProject()
+    const subfolder = join(projectDir, 'packages', 'app')
+    const authHeaders = mockMessages()
+    const { result } = await loaderFor({
+      directory: subfolder,
+      worktree: projectDir,
+    })
+
+    await result.fetch(MESSAGES_URL, EMPTY_POST)
+    expect(authHeaders[0]).toContain('project-access')
+  })
+
+  test('picks up a project file added after the loader ran', async () => {
+    const authHeaders = mockMessages()
+    const { result } = await loaderFor({ directory: projectDir })
+
+    await result.fetch(MESSAGES_URL, EMPTY_POST)
+    seedProject()
+    await result.fetch(MESSAGES_URL, EMPTY_POST)
+
+    expect(authHeaders[0]).toContain('global-access')
+    expect(authHeaders[1]).toContain('project-access')
+  })
+
+  test('stays pinned: never falls back to the global account when the project account fails', async () => {
+    seedProject()
+    const authHeaders = mockMessages(
+      () => new Response('rate limited', { status: 429 }),
+    )
+    const { result } = await loaderFor({ directory: projectDir })
+
+    const response = await result.fetch(MESSAGES_URL, EMPTY_POST)
+
+    // The real 429 surfaces, and the global account was never contacted.
+    expect(response.status).toBe(429)
+    expect(authHeaders).toHaveLength(1)
+    expect(authHeaders.some((h) => h.includes('global-access'))).toBe(false)
+    // The cooldown is recorded in the project file, not the global pool.
+    const [account] = new AccountStore(projectAuthPath).list()
+    expect(account!.cooldownUntil ?? 0).toBeGreaterThan(Date.now())
+    expect(new AccountStore(globalStorePath).list()).toHaveLength(0)
+  })
+
+  test('fails over between accounts inside the project file, latest login first', async () => {
+    const store = new AccountStore(projectAuthPath)
+    store.add({
+      refresh: 'older-refresh',
+      access: 'older-access',
+      expires: Date.now() + 100_000,
+    })
+    store.add({
+      refresh: 'newest-refresh',
+      access: 'newest-access',
+      expires: Date.now() + 100_000,
+    })
+    store.setPrimaryByRefresh('newest-refresh')
+
+    const authHeaders = mockMessages((auth) =>
+      auth.includes('newest-access')
+        ? new Response('rate limited', { status: 429 })
+        : new Response(null, { status: 200 }),
+    )
+    const { result, client } = await loaderFor({ directory: projectDir })
+
+    const response = await result.fetch(MESSAGES_URL, EMPTY_POST)
+    expect(response.status).toBe(200)
+
+    expect(authHeaders[0]).toContain('newest-access')
+    expect(authHeaders[1]).toContain('older-access')
+    expect(authHeaders.some((h) => h.includes('global-access'))).toBe(false)
+    // A project failover must NOT promote anything into OpenCode's global slot.
+    expect(client.auth.set).not.toHaveBeenCalled()
+  })
+
+  test('persists a refreshed project token to the project file, not to OpenCode', async () => {
+    seedProject({
+      access: 'expired-project-access',
+      expires: Date.now() - 1000,
+    })
+    globalThis.fetch = mock((input: any, init: any) => {
+      const url = extractUrl(input)
+      if (url.includes('/v1/oauth/token')) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              refresh_token: 'project-rotated',
+              access_token: 'project-new-access',
+              expires_in: 3600,
+            }),
+            { status: 200 },
+          ),
+        )
+      }
+      if (url.includes('/v1/messages')) {
+        expect((init?.headers as Headers).get('authorization')).toContain(
+          'project-new-access',
+        )
+      }
+      return Promise.resolve(new Response(null, { status: 200 }))
+    }) as unknown as typeof fetch
+
+    const { result, client } = await loaderFor({ directory: projectDir })
+    const response = await result.fetch(MESSAGES_URL, EMPTY_POST)
+    expect(response.status).toBe(200)
+
+    const [account] = new AccountStore(projectAuthPath).list()
+    expect(account!.refresh).toBe('project-rotated')
+    expect(account!.access).toBe('project-new-access')
+    expect(client.auth.set).not.toHaveBeenCalled()
+  })
+
+  test('throws instead of silently using the global login when the project file is unusable', async () => {
+    mkdirSync(join(projectDir, '.opencode'), { recursive: true })
+    writeFileSync(projectAuthPath, '{ this is not json')
+    const authHeaders = mockMessages()
+    const { result } = await loaderFor({ directory: projectDir })
+
+    await expect(result.fetch(MESSAGES_URL, EMPTY_POST)).rejects.toThrow(
+      'has no valid accounts',
+    )
+    expect(authHeaders).toHaveLength(0)
+  })
+
+  test('names the project file when every project account fails to refresh', async () => {
+    seedProject({ expires: Date.now() - 1000 })
+    globalThis.fetch = mock((input: any) => {
+      if (extractUrl(input).includes('/v1/oauth/token')) {
+        return Promise.resolve(
+          new Response(JSON.stringify({ error: 'invalid_grant' }), {
+            status: 400,
+          }),
+        )
+      }
+      return Promise.resolve(new Response(null, { status: 200 }))
+    }) as unknown as typeof fetch
+
+    const { result } = await loaderFor({ directory: projectDir })
+    await expect(result.fetch(MESSAGES_URL, EMPTY_POST)).rejects.toThrow(
+      projectAuthPath,
+    )
+  })
+
+  describe('"this project only" login', () => {
+    /** Mock the OAuth token exchange for a brand-new login. */
+    function mockLoginExchange(email = 'proj@example.com') {
+      globalThis.fetch = mock((input: any) => {
+        const url = extractUrl(input)
+        if (url.includes('/v1/oauth/token')) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                refresh_token: 'login-refresh',
+                access_token: 'login-access',
+                expires_in: 3600,
+                account: { email },
+              }),
+              { status: 200 },
+            ),
+          )
+        }
+        return Promise.resolve(new Response(null, { status: 200 }))
+      }) as unknown as typeof fetch
+    }
+
+    async function runLogin(plugin: any) {
+      const method = plugin.auth.methods.find(
+        (m: any) => m.label === 'Claude Pro/Max (this project only)',
+      )
+      const flow = await method.authorize()
+      const state = new URL(flow.url).searchParams.get('state')
+      return flow.callback(`logincode#${state}`)
+    }
+
+    test('writes the project file and leaves the global credential unchanged', async () => {
+      mockLoginExchange()
+      const { plugin } = await loaderFor({ directory: projectDir })
+      const existing = globalAuth()
+
+      const outcome = await runLogin(plugin)
+
+      // OpenCode is handed back the credential it already has, so its global
+      // login is not overwritten by this project-only login.
+      expect(outcome.type).toBe('success')
+      expect(outcome.refresh).toBe(existing.refresh)
+      expect(outcome.access).toBe(existing.access)
+
+      const [account] = new AccountStore(projectAuthPath).list()
+      expect(account!.refresh).toBe('login-refresh')
+      expect(account!.email).toBe('proj@example.com')
+      expect(account!.primary).toBe(true)
+
+      // The global pool never saw the project login.
+      expect(new AccountStore(globalStorePath).list()).toHaveLength(0)
+    })
+
+    test('git-ignores the project auth file', async () => {
+      mockLoginExchange()
+      const { plugin } = await loaderFor({ directory: projectDir })
+
+      await runLogin(plugin)
+
+      const gitignore = readFileSync(
+        join(projectDir, '.opencode', '.gitignore'),
+        'utf8',
+      )
+      expect(gitignore.split('\n')).toContain('anthropic-auth.json*')
+    })
+
+    test('then routes this project through the new account', async () => {
+      mockLoginExchange()
+      const { plugin, result } = await loaderFor({ directory: projectDir })
+      await runLogin(plugin)
+
+      const authHeaders = mockMessages()
+      await result.fetch(MESSAGES_URL, EMPTY_POST)
+      expect(authHeaders[0]).toContain('login-access')
+    })
+
+    test('writes to the worktree root when started in a subfolder', async () => {
+      mockLoginExchange()
+      const { plugin } = await loaderFor({
+        directory: join(projectDir, 'packages', 'app'),
+        worktree: projectDir,
+      })
+
+      await runLogin(plugin)
+      expect(new AccountStore(projectAuthPath).list()).toHaveLength(1)
+    })
+
+    test('a second project login becomes the first choice and keeps the old one', async () => {
+      seedProject()
+      mockLoginExchange('second@example.com')
+      const { plugin } = await loaderFor({ directory: projectDir })
+
+      await runLogin(plugin)
+
+      const accounts = new AccountStore(projectAuthPath).list()
+      expect(accounts.map((a) => a.refresh).sort()).toEqual([
+        'login-refresh',
+        'project-refresh',
+      ])
+      expect(accounts.find((a) => a.primary)?.refresh).toBe('login-refresh')
+    })
+
+    test('never returns project credentials when there is no global OAuth login to preserve', async () => {
+      mockLoginExchange()
+      // The loader never ran, so no global credential is known.
+      const plugin = await getPlugin(undefined, { directory: projectDir })
+
+      const outcome = await runLogin(plugin)
+
+      expect(outcome).toEqual({ type: 'failed' })
+      expect(new AccountStore(projectAuthPath).list()).toHaveLength(0)
+    })
+
+    test('fails (and writes nothing) when there is no project directory', async () => {
+      mockLoginExchange()
+      const { plugin } = await loaderFor({})
+
+      const outcome = await runLogin(plugin)
+
+      expect(outcome.type).toBe('failed')
+      expect(new AccountStore(globalStorePath).list()).toHaveLength(0)
+    })
   })
 })

@@ -147,10 +147,16 @@ export async function refreshCredential(
 export function claudeProMaxMethod(
   ctx: IntegrationContext,
   deadTokens: DeadRefreshTokens,
+  integrationID = INTEGRATION_ID,
 ): IntegrationOAuthMethodRegistration {
+  const project = integrationID !== INTEGRATION_ID
   return {
-    integrationID: INTEGRATION_ID,
-    method: { id: OAUTH_METHOD_ID, type: 'oauth', label: 'Claude Pro/Max' },
+    integrationID,
+    method: {
+      id: OAUTH_METHOD_ID,
+      type: 'oauth',
+      label: project ? 'Claude Pro/Max (this project only)' : 'Claude Pro/Max',
+    },
     authorize: async () => {
       const result = await authorize('max')
       return {
@@ -177,7 +183,13 @@ export function claudeProMaxMethod(
         },
       }
     },
-    refresh: (credential) => refreshCredential(ctx, credential, deadTokens),
+    // Project credentials must never get the global pool's grace period:
+    // report a rejected refresh directly instead of attempting failover.
+    refresh: async (credential) => {
+      if (!project) return refreshCredential(ctx, credential, deadTokens)
+      const tokens = await refreshAccessToken(credential.refresh)
+      return toCredential(tokens, credentialEmail(credential))
+    },
     label: (credential) => credentialEmail(credential),
   }
 }

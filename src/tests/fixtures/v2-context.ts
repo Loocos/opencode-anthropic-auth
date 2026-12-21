@@ -53,6 +53,7 @@ export function createFakeContext(options: Record<string, unknown> = {}) {
   const hooks = new Map<string, (event: any) => Promise<void> | void>()
   const hookOptions = new Map<string, unknown>()
   const modelTransforms: Array<(editor: any) => void> = []
+  const providerTransforms: Array<(editor: any) => void> = []
   const storage = new Map<string, unknown>()
   const attempts = new Map<string, { status: string; message?: string }>()
   const statuses: Array<{ id: string; status: unknown }> = []
@@ -113,7 +114,11 @@ export function createFakeContext(options: Record<string, unknown> = {}) {
     app: { name: 'opencode', version: '2.4.5', channel: 'latest' },
     location: {
       directory: '/tmp/project',
-      project: { id: 'p', directory: '/tmp/project' },
+      project: {
+        id: 'p',
+        directory: '/tmp/project',
+        canonical: '/tmp/project',
+      },
     },
     options,
     storage: {
@@ -223,6 +228,13 @@ export function createFakeContext(options: Record<string, unknown> = {}) {
         }),
       },
     },
+    provider: {
+      transform: async (callback: (editor: any) => void) => {
+        providerTransforms.push(callback)
+        return { dispose: async () => {} }
+      },
+      reload: mock(async () => {}),
+    },
     model: {
       transform: async (callback: (editor: any) => void) => {
         modelTransforms.push(callback)
@@ -268,6 +280,7 @@ export function createFakeContext(options: Record<string, unknown> = {}) {
     statuses,
     activate,
     findMethod,
+    providerTransforms,
     addCredential,
     activeCredential: (integrationID = 'anthropic') =>
       ordered(integrationID)[0],
